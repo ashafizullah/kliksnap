@@ -9,8 +9,26 @@ pub fn recognize(img: &RgbaImage) -> Result<String, String> {
     imp::recognize(img)
 }
 
+/// Loads the OS text model now, so the first real read is quick.
+pub fn warm_up() {
+    #[cfg(target_os = "macos")]
+    if imp::in_helper() {
+        return;
+    }
+    let _ = recognize(&RgbaImage::new(64, 32));
+}
+
+/// Runs the text helper and returns true when this process was launched as
+/// one (macOS); the app then exits without starting.
+#[cfg(target_os = "macos")]
+pub use imp::helper_main;
+#[cfg(not(target_os = "macos"))]
+pub fn helper_main() -> bool {
+    false
+}
+
 /// A recognized word and where it is, in image pixels (`x, y, w, h`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Word {
     pub text: String,
     pub rect: [f64; 4],
@@ -70,6 +88,8 @@ fn scan_qr(img: &RgbaImage) -> Result<Vec<String>, String> {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{c_void, CStr};
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use objc2::rc::{autoreleasepool, Allocated, Retained};
@@ -77,6 +97,7 @@ mod imp {
     use objc2::{msg_send, sel};
     use objc2_core_foundation::CGRect;
     use objc2_foundation::NSRange;
+    use serde::{de::DeserializeOwned, Serialize};
     use xcap::image::RgbaImage;
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -123,7 +144,7 @@ mod imp {
     }
 
     pub fn recognize(img: &RgbaImage) -> Result<String, String> {
-        with_cg_image(img, |cg_image| unsafe { run_vision(cg_image) })
+        guarded(TEXT, img, text_here)
     }
 
     pub fn scan_codes(img: &RgbaImage) -> Result<Vec<String>, String> {
@@ -131,8 +152,105 @@ mod imp {
     }
 
     pub fn words(img: &RgbaImage) -> Result<Vec<super::Word>, String> {
+        guarded(WORDS, img, words_here)
+    }
+
+    fn text_here(img: &RgbaImage) -> Result<String, String> {
+        with_cg_image(img, |cg_image| unsafe { run_vision(cg_image) })
+    }
+
+    fn words_here(img: &RgbaImage) -> Result<Vec<super::Word>, String> {
         let size = (img.width() as f64, img.height() as f64);
         with_cg_image(img, |cg_image| unsafe { run_words(cg_image, size) })
+    }
+
+    const HELPER_FLAG: &str = "--ocr-helper";
+    const TEXT: &str = "text";
+    const WORDS: &str = "words";
+
+    /// Set once text recognition fails in this process even on the CPU. On
+    /// macOS 27 a long-running process can lose the text model for good: every
+    /// request then fails with E5RT error 13 (CRImageReaderError 1), on the
+    /// CPU too, while a new process reads the same image fine. From then on
+    /// each read runs in a short-lived helper process.
+    static IN_HELPER: AtomicBool = AtomicBool::new(false);
+
+    pub fn in_helper() -> bool {
+        IN_HELPER.load(Ordering::Relaxed)
+    }
+
+    /// Reads `img` in this process, or in a helper once that has failed here.
+    fn guarded<T: Default + Serialize + DeserializeOwned>(
+        mode: &str,
+        img: &RgbaImage,
+        here: fn(&RgbaImage) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Vision rejects images of 2 pixels or less in either dimension; they
+        // hold no text, and the failure must not count against the process.
+        if img.width() <= 2 || img.height() <= 2 {
+            return Ok(T::default());
+        }
+        if !in_helper() {
+            match here(img) {
+                Ok(v) => return Ok(v),
+                Err(e) => eprintln!("text recognition failed ({e}); using a helper process"),
+            }
+            IN_HELPER.store(true, Ordering::Relaxed);
+        }
+        in_new_process(mode, img)
+    }
+
+    /// Runs `mode` on `img` in a new process of this app: the image goes in
+    /// as raw RGBA on stdin, the result comes back as JSON on stdout.
+    fn in_new_process<T: DeserializeOwned>(mode: &str, img: &RgbaImage) -> Result<T, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(exe)
+            .args([
+                HELPER_FLAG,
+                mode,
+                &img.width().to_string(),
+                &img.height().to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not start the text helper: {e}"))?;
+        // The helper reads all of stdin before it writes, so this can't deadlock.
+        let wrote = child.stdin.take().map(|mut s| s.write_all(img.as_raw()));
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if let Some(Err(e)) = wrote {
+            return Err(format!("text helper failed: {e}"));
+        }
+        serde_json::from_slice::<Result<T, String>>(&out.stdout)
+            .map_err(|_| format!("text helper failed ({})", out.status))?
+    }
+
+    /// The helper side of `in_new_process`. Returns false when this process
+    /// was not launched as a helper.
+    pub fn helper_main() -> bool {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) != Some(HELPER_FLAG) {
+            return false;
+        }
+        let img = || -> Result<RgbaImage, String> {
+            let size = |i: usize| args.get(i).and_then(|v| v.parse::<u32>().ok());
+            let (w, h) = size(2).zip(size(3)).ok_or("bad helper arguments")?;
+            let mut raw = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut raw)
+                .map_err(|e| e.to_string())?;
+            RgbaImage::from_raw(w, h, raw).ok_or_else(|| "bad image".into())
+        };
+        let reply = match args.get(1).map(String::as_str) {
+            Some(TEXT) => serde_json::to_vec(&img().and_then(|i| text_here(&i))),
+            Some(WORDS) => serde_json::to_vec(&img().and_then(|i| words_here(&i))),
+            _ => serde_json::to_vec(&Err::<(), _>("bad helper mode")),
+        };
+        if let Ok(bytes) = reply {
+            let _ = std::io::stdout().write_all(&bytes);
+        }
+        true
     }
 
     fn with_cg_image<T>(

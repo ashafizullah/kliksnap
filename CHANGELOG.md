@@ -3,6 +3,12 @@
 The section for each version becomes its GitHub release notes and the text of
 the in-app "Update available" dialog. Keep entries short and user-facing.
 
+## 0.23.1
+
+### Fixed
+
+- On macOS, Copy Text no longer keeps failing with "CRImageReaderError 1" once KlikSnap has been running for a while: when macOS stops reading text inside the app, KlikSnap reads it in a separate short-lived process instead
+
 ## 0.23.0
 
 ### Changed

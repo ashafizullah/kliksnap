@@ -1256,6 +1256,12 @@ fn on_window_destroyed(app: &AppHandle, label: &str) {
     }
 }
 
+/// Runs a helper task instead of the app when launched as one (the macOS text
+/// helper); true if it did, and the process should then exit.
+pub fn run_helper() -> bool {
+    ocr::helper_main()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
