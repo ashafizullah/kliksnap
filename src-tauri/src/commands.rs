@@ -41,7 +41,7 @@ pub fn window_ready(window: WebviewWindow, state: State<AppState>) {
                 // The OS loads its OCR model on first use, which can take many
                 // seconds; start that now while the user is still selecting.
                 // Not earlier: it competes with capturing and painting the overlay.
-                std::thread::spawn(|| crate::ocr::recognize(&RgbaImage::new(64, 32)));
+                std::thread::spawn(crate::ocr::warm_up);
             }
         }
     } else if label == "scroll" {
